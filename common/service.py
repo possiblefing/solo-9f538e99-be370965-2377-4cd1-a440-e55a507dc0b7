@@ -124,6 +124,13 @@ def ingest_event(conn: sqlite3.Connection, payload: dict, now: Optional[float] =
         )
 
         notifications = _apply_notification_policy(conn, fp, round_no, kind, summary, now)
+        # Recompute downstream impacts from this same (still uncommitted)
+        # snapshot: a firing/recovery and its impact result commit atomically.
+        # Local import keeps the module graph acyclic (dependencies imports
+        # Reject from this module).
+        from .dependencies import reconcile_impacts
+
+        impact_changes = reconcile_impacts(conn, now)
         alert = _get_alert(conn, fp)
 
     return {
@@ -131,6 +138,7 @@ def ingest_event(conn: sqlite3.Connection, payload: dict, now: Optional[float] =
         "event": event,
         "alert": alert,
         "notifications_enqueued": notifications,
+        "impact_changes": impact_changes,
     }
 
 

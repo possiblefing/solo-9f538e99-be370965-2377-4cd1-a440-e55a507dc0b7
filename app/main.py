@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, Literal
 
-from common import service
+from common import dependencies, service
 from common.config import AppConfig
 from common.db import connect, init_db
 
@@ -87,6 +87,11 @@ class SilenceIn(BaseModel):
     reason: str = ""
 
 
+class DependencyIn(BaseModel):
+    upstream: str = Field(min_length=1)
+    downstream: str = Field(min_length=1)
+
+
 # --------------------------------------------------------------------------- #
 # API
 # --------------------------------------------------------------------------- #
@@ -145,6 +150,35 @@ def delete_silence() -> dict:
     # the outbox instead of waiting for the next worker tick.
     result["released"] = service.sweep_silences(_conn)
     return result
+
+
+# --------------------------------------------------------------------------- #
+# Dependency graph + downstream impact tracking
+# --------------------------------------------------------------------------- #
+@app.get("/api/dependencies")
+def get_dependencies() -> dict:
+    return {"dependencies": dependencies.list_dependencies(_conn)}
+
+
+@app.post("/api/dependencies")
+def post_dependency(body: DependencyIn) -> dict:
+    try:
+        return dependencies.add_dependency(_conn, body.model_dump())
+    except service.Reject as exc:
+        raise HTTPException(status_code=409, detail={"error": exc.code, "message": exc.message})
+
+
+@app.delete("/api/dependencies")
+def delete_dependency(body: DependencyIn) -> dict:
+    try:
+        return dependencies.remove_dependency(_conn, body.model_dump())
+    except service.Reject as exc:
+        raise HTTPException(status_code=409, detail={"error": exc.code, "message": exc.message})
+
+
+@app.get("/api/impacts")
+def get_impacts() -> dict:
+    return {"impacts": dependencies.list_impacts(_conn)}
 
 
 # --------------------------------------------------------------------------- #

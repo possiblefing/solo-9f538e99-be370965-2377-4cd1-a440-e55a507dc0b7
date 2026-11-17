@@ -62,6 +62,40 @@ CREATE TABLE IF NOT EXISTS silences (
     reason     TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL
 );
+
+-- Service dependency graph: an edge (upstream -> downstream) says the
+-- downstream service is affected while an upstream fault round is firing.
+-- Self loops are structurally impossible; longer cycles are rejected in code.
+CREATE TABLE IF NOT EXISTS dependencies (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    upstream    TEXT NOT NULL,
+    downstream  TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    UNIQUE (upstream, downstream),
+    CHECK (upstream <> downstream)
+);
+
+-- One row per (downstream target, upstream source fault round). A row is
+-- 'active' while the source round is firing and a dependency path still
+-- reaches the target; ending keeps the row for historical inspection, and a
+-- later re-impact opens a brand-new row (its own first_affected_at).
+CREATE TABLE IF NOT EXISTS impacts (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    target            TEXT NOT NULL,
+    source            TEXT NOT NULL,
+    round             INTEGER NOT NULL,
+    first_affected_at REAL NOT NULL,
+    ended_at          REAL,
+    end_reason        TEXT
+                      CHECK (end_reason IS NULL
+                             OR end_reason IN ('recovered', 'dependency_removed'))
+);
+
+-- At most one open impact per target/source/round; ended rows are untouched.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_impacts_active
+    ON impacts(target, source, round) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_impacts_target ON impacts(target);
+CREATE INDEX IF NOT EXISTS ix_impacts_source_round ON impacts(source, round);
 """
 
 

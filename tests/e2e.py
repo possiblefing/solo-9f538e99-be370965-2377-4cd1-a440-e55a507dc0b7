@@ -84,6 +84,41 @@ def wait_delivered(fp, expected_count, timeout=10.0):
     return wait_until(f"{fp} {expected_count} delivered", check, timeout)
 
 
+# --------------------------------------------------------------------------- #
+# Dependency / impact helpers
+# --------------------------------------------------------------------------- #
+def add_dep(upstream, downstream, expect=200):
+    return http("POST", f"{BASE}/api/dependencies",
+                {"upstream": upstream, "downstream": downstream}, expect=expect)
+
+
+def remove_dep(upstream, downstream, expect=200):
+    return http("DELETE", f"{BASE}/api/dependencies",
+                {"upstream": upstream, "downstream": downstream}, expect=expect)
+
+
+def dep_edges():
+    _, data = http("GET", f"{BASE}/api/dependencies")
+    return {(d["upstream"], d["downstream"]) for d in data["dependencies"]}
+
+
+def impact_rows():
+    _, data = http("GET", f"{BASE}/api/impacts")
+    return data["impacts"]
+
+
+def active_impacts():
+    """Map (target, source, round) -> active impact row."""
+    return {(i["target"], i["source"], i["round"]): i
+            for i in impact_rows() if i["active"]}
+
+
+def history_for(target, source, round_no):
+    return [i for i in impact_rows()
+            if i["target"] == target and i["source"] == source
+            and i["round"] == round_no]
+
+
 class E2ETestCase(unittest.TestCase):
     tmpdir: str
     alert_server = None
@@ -349,6 +384,325 @@ class E2ETestCase(unittest.TestCase):
              {"fingerprint": fp, "seq": 2, "kind": "firing", "summary": "late again"},
              expect=409)
         self.assertEqual(alert_status(fp)["status"], "recovered")
+
+    # ------------------------------------------------------------------ #
+    # Dependency impact tracking
+    # ------------------------------------------------------------------ #
+    def test_09_dependency_crud_and_cycle_rejection(self):
+        a, b, c = "dep09/a", "dep09/b", "dep09/c"
+        # self loop refused. The stdlib runner returns the error at top level;
+        # the FastAPI app wraps the same code under {"detail": {...}}.
+        status, body = add_dep(a, a, expect=409)
+        self.assertEqual(body.get("error") or body["detail"]["error"],
+                         "cyclic_dependency")
+        # invalid payloads
+        http("POST", f"{BASE}/api/dependencies", {"upstream": "", "downstream": b},
+             expect=409)
+        http("POST", f"{BASE}/api/dependencies", {"upstream": a}, expect=409)
+
+        add_dep(a, b)
+        add_dep(b, c)
+        self.assertIn((a, b), dep_edges())
+        self.assertIn((b, c), dep_edges())
+
+        # c -> a would close the loop a -> b -> c -> a
+        status, body = add_dep(c, a, expect=409)
+        self.assertEqual(body.get("error") or body["detail"]["error"],
+                         "cyclic_dependency")
+        # nothing was stored, so the graph stays the same
+        self.assertNotIn((c, a), dep_edges())
+
+        # adding the same edge again is an idempotent no-op
+        status, body = add_dep(a, b)
+        self.assertEqual(body["result"], "duplicate_replayed")
+
+        # deleting a missing edge reports not_found without side effects
+        status, body = remove_dep(a, c)
+        self.assertEqual(body["result"], "not_found")
+
+        remove_dep(a, b)
+        self.assertNotIn((a, b), dep_edges())
+        self.assertIn((b, c), dep_edges())
+
+    def test_10_multilevel_impact_and_recovery(self):
+        db, cache, api, web = "dep10/db", "dep10/cache", "dep10/api", "dep10/web"
+        add_dep(db, cache)
+        add_dep(cache, api)
+        add_dep(api, web)  # four-level chain
+
+        # edges added before any fault: nothing active yet
+        self.assertEqual(active_impacts(), {})
+
+        # round 1 fires on the root: every transitive downstream is impacted
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": db, "seq": 1, "kind": "firing", "summary": "db down"},
+             expect=200)
+        active = active_impacts()
+        for target in (cache, api, web):
+            self.assertIn((target, db, 1), active)
+        # the faulting service itself is not listed as its own downstream
+        self.assertNotIn((db, db, 1), active)
+        first_times = {k: v["first_affected_at"] for k, v in active.items()}
+
+        # a mid-chain new edge while the round is firing extends the impact
+        worker = "dep10/worker"
+        add_dep(cache, worker)
+        active = active_impacts()
+        self.assertIn((worker, db, 1), active)
+        # pre-existing first-affected timestamps never move
+        for k, ts in first_times.items():
+            self.assertEqual(active[k]["first_affected_at"], ts)
+
+        # recovery of round 1 ends every impact with reason 'recovered'
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": db, "seq": 2, "kind": "recovery", "summary": "db back"},
+             expect=200)
+        self.assertEqual(active_impacts(), {})
+        for target in (cache, api, web, worker):
+            rows = history_for(target, db, 1)
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0]["active"])
+            self.assertEqual(rows[0]["end_reason"], "recovered")
+            self.assertIsNotNone(rows[0]["ended_at"])
+
+        # re-trigger = round 2 opens fresh impact rows with new first times
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": db, "seq": 3, "kind": "firing", "summary": "db down again"},
+             expect=200)
+        active = active_impacts()
+        for target in (cache, api, web, worker):
+            self.assertIn((target, db, 2), active)
+            old = history_for(target, db, 1)[0]
+            self.assertNotEqual(active[(target, db, 2)]["first_affected_at"],
+                                old["first_affected_at"])
+            # the ended round-1 row is still queryable
+            self.assertEqual(len(history_for(target, db, 1)), 1)
+        # cleanup so later tests start graph-clean
+        remove_dep(cache, worker)
+
+    def test_11_two_rounds_partial_recovery_and_alternate_paths(self):
+        src, mid, dst = "dep11/src", "dep11/mid", "dep11/dst"
+        add_dep(src, mid)
+        add_dep(mid, dst)
+        # direct alternate path src -> dst alongside src -> mid -> dst
+        add_dep(src, dst)
+
+        # round 1 fires
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": src, "seq": 1, "kind": "firing", "summary": "r1 fire"},
+             expect=200)
+        self.assertIn((dst, src, 1), active_impacts())
+        self.assertIn((mid, src, 1), active_impacts())
+        r1_first = active_impacts()[(dst, src, 1)]["first_affected_at"]
+
+        # round 1 recovers, then round 2 fires: dst is impacted by both over time
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": src, "seq": 2, "kind": "recovery", "summary": "r1 rec"},
+             expect=200)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": src, "seq": 3, "kind": "firing", "summary": "r2 fire"},
+             expect=200)
+        active = active_impacts()
+        self.assertNotIn((dst, src, 1), active)
+        self.assertIn((dst, src, 2), active)
+        r2_first = active[(dst, src, 2)]["first_affected_at"]
+        self.assertNotEqual(r1_first, r2_first)
+        # round-1 history stays queryable with its own first timestamp
+        r1_hist = history_for(dst, src, 1)
+        self.assertEqual(len(r1_hist), 1)
+        self.assertEqual(r1_hist[0]["first_affected_at"], r1_first)
+        self.assertEqual(r1_hist[0]["end_reason"], "recovered")
+
+        # remove one path while round 2 still has another: impact must survive
+        remove_dep(mid, dst)
+        active = active_impacts()
+        self.assertIn((dst, src, 2), active, "alternate path keeps the impact alive")
+        self.assertEqual(active[(dst, src, 2)]["first_affected_at"], r2_first)
+        # mid is still reached directly from src, so its impact survives too
+        self.assertIn((mid, src, 2), active)
+
+        # removing the last path ends round-2 impact with dependency_removed
+        remove_dep(src, dst)
+        active = active_impacts()
+        self.assertNotIn((dst, src, 2), active)
+        r2_hist = history_for(dst, src, 2)
+        self.assertEqual(len(r2_hist), 1)
+        self.assertEqual(r2_hist[0]["end_reason"], "dependency_removed")
+        self.assertEqual(r2_hist[0]["first_affected_at"], r2_first)
+        # the round is still firing (only its reachability changed)
+        self.assertEqual(alert_status(src)["status"], "firing")
+
+        # re-adding an edge while the round stays firing re-opens a NEW row:
+        # the old ended row remains and the new one gets its own first time
+        add_dep(src, dst)
+        active = active_impacts()
+        self.assertIn((dst, src, 2), active)
+        new_row = active[(dst, src, 2)]
+        self.assertGreaterEqual(new_row["first_affected_at"], r2_first)
+        self.assertEqual(len(history_for(dst, src, 2)), 2)
+
+        # a second, independent source impacting the same target coexists
+        other = "dep11/other"
+        add_dep(other, dst)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": other, "seq": 1, "kind": "firing", "summary": "other fire"},
+             expect=200)
+        active = active_impacts()
+        self.assertIn((dst, src, 2), active)
+        self.assertIn((dst, other, 1), active)
+
+        # recovering one round closes only that round's rows
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": src, "seq": 4, "kind": "recovery", "summary": "r2 rec"},
+             expect=200)
+        active = active_impacts()
+        self.assertNotIn((dst, src, 2), active)
+        self.assertNotIn((mid, src, 2), active)
+        self.assertIn((dst, other, 1), active)
+        # dst's round-2 history now holds both end reasons: the first path
+        # died with the edge, the re-opened row ended on recovery (the API
+        # orders history newest-ended first, so compare as a multiset)
+        dst_r2 = history_for(dst, src, 2)
+        self.assertEqual(sorted(r["end_reason"] for r in dst_r2),
+                         ["dependency_removed", "recovered"])
+        # mid stayed reachable the whole time, so its only row ends recovered
+        self.assertEqual([r["end_reason"] for r in history_for(mid, src, 2)],
+                         ["recovered"])
+
+    def test_12_dependency_changes_never_touch_notifications(self):
+        fp = "dep12/svc"
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 1, "kind": "firing", "summary": "fire"},
+             expect=200)
+        wait_delivered(fp, 1)
+        before = {k: v for k, v in received_nos().items() if k.startswith(fp)}
+
+        downstream = "dep12/down"
+        add_dep(fp, downstream)
+        remove_dep(fp, downstream)
+        add_dep(fp, downstream)
+        time.sleep(0.3)
+
+        # the outbox and the receiver still hold exactly the one notification
+        self.assertEqual(len(outbox_rows(fp)), 1)
+        after = {k: v for k, v in received_nos().items() if k.startswith(fp)}
+        self.assertEqual(set(before), set(after))
+        for no in before:
+            self.assertEqual(after[no]["first_seen_at"], before[no]["first_seen_at"])
+
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": fp, "seq": 2, "kind": "recovery", "summary": "rec"},
+             expect=200)
+        wait_delivered(fp, 2)
+
+    def test_13_impacts_survive_restart(self):
+        root, leaf = "dep13/root", "dep13/leaf"
+        add_dep(root, leaf)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": root, "seq": 1, "kind": "firing", "summary": "fire"},
+             expect=200)
+        key = (leaf, root, 1)
+        self.assertIn(key, active_impacts())
+        first_before = active_impacts()[key]["first_affected_at"]
+        edges_before = dep_edges()
+
+        self.alert_server.stop_event.set()
+        self.alert_server.shutdown()
+        self.alert_server.server_close()
+        time.sleep(0.2)
+        type(self).alert_server = run_alert_service("127.0.0.1", ALERT_PORT)
+        wait_until("alert healthy after restart",
+                   lambda: http("GET", f"{BASE}/health")[0] == 200)
+
+        # graph, active impact and its original first-affected time all persist
+        self.assertEqual(dep_edges(), edges_before)
+        active = active_impacts()
+        self.assertIn(key, active)
+        self.assertEqual(active[key]["first_affected_at"], first_before)
+
+        # ending the round after restart keeps the historical row
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": root, "seq": 2, "kind": "recovery", "summary": "rec"},
+             expect=200)
+        self.assertNotIn(key, active_impacts())
+        hist = history_for(leaf, root, 1)
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["end_reason"], "recovered")
+        self.assertEqual(hist[0]["first_affected_at"], first_before)
+
+    def test_14_interleaved_events_and_edges_are_consistent(self):
+        import threading
+
+        # Deterministic single-threaded interleaving: every response must
+        # already match the state its own transaction committed.
+        root, a, b = "dep14/root", "dep14/a", "dep14/b"
+        add_dep(root, a)
+        http("POST", f"{BASE}/api/events",
+             {"fingerprint": root, "seq": 1, "kind": "firing", "summary": "fire"},
+             expect=200)
+        self.assertIn((a, root, 1), active_impacts())
+
+        add_dep(a, b)  # transitive impact appears immediately
+        self.assertIn((b, root, 1), active_impacts())
+        remove_dep(a, b)
+        self.assertNotIn((b, root, 1), active_impacts())
+        self.assertIn((a, root, 1), active_impacts())
+
+        # Concurrent stress: disjoint service prefixes per thread, then verify
+        # the stored impacts equal a recomputation from the committed graph.
+        def worker(tid: int) -> None:
+            p = f"dep14/t{tid}"
+            r, x, y = f"{p}/r", f"{p}/x", f"{p}/y"
+            add_dep(r, x)
+            http("POST", f"{BASE}/api/events",
+                 {"fingerprint": r, "seq": 1, "kind": "firing",
+                  "summary": f"t{tid} fire"}, expect=200)
+            add_dep(x, y)
+            assert (y, r, 1) in active_impacts()
+            remove_dep(x, y)
+            assert (y, r, 1) not in active_impacts()
+            assert (x, r, 1) in active_impacts()
+            # a cyclic attempt must always be rejected under any interleaving
+            status, _ = add_dep(x, r, expect=409)
+            assert status == 409
+            http("POST", f"{BASE}/api/events",
+                 {"fingerprint": r, "seq": 2, "kind": "recovery",
+                  "summary": f"t{tid} rec"}, expect=200)
+            assert (x, r, 1) not in active_impacts()
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+            self.assertFalse(t.is_alive(), "worker thread deadlocked")
+
+        # Final invariant: no active impact may reference a recovered round or
+        # a target that is no longer reachable through the committed graph.
+        edges = dep_edges()
+        graph: dict[str, list[str]] = {}
+        for u, d in edges:
+            graph.setdefault(u, []).append(d)
+
+        def reachable(source: str) -> set[str]:
+            seen, stack = set(), list(graph.get(source, ()))
+            while stack:
+                node = stack.pop()
+                if node not in seen:
+                    seen.add(node)
+                    stack.extend(graph.get(node, ()))
+            return seen
+
+        firing = {a_["fingerprint"]: a_["round"]
+                  for a_ in http("GET", f"{BASE}/api/alerts")[1]["alerts"]
+                  if a_["status"] == "firing"}
+        for key, row in active_impacts().items():
+            target, source, round_no = key
+            self.assertEqual(round_no, firing.get(source),
+                             f"active impact {key} references a non-firing round")
+            self.assertIn(target, reachable(source),
+                          f"active impact {key} has no committed dependency path")
+            self.assertIsNone(row["ended_at"])
 
 
 if __name__ == "__main__":

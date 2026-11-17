@@ -15,7 +15,7 @@ from typing import Any, Callable
 from urllib import request as urlrequest
 from urllib.error import HTTPError, URLError
 
-from common import notifier_core, service
+from common import dependencies, notifier_core, service
 from common.config import AppConfig, NotifierConfig
 from common.db import connect, init_db
 
@@ -107,9 +107,14 @@ class JsonRouter(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
+        body: Any = {}
+        if int(self.headers.get("Content-Length", 0)) > 0:
+            body = self._read_json()
+            if body is None:
+                return
         for method, prefix, handler in self.routes:
             if method == "DELETE" and path == prefix:
-                self._dispatch(handler, {})
+                self._dispatch(handler, body)
                 return
         self._json(404, {"error": "not_found"})
 
@@ -210,6 +215,18 @@ def run_alert_service(host: str, port: int) -> ThreadingHTTPServer:
         result["released"] = service.sweep_silences(conn)
         return result
 
+    def h_dependencies_list(_: Any) -> dict:
+        return {"dependencies": dependencies.list_dependencies(conn)}
+
+    def h_dependency_add(body: Any) -> dict:
+        return dependencies.add_dependency(conn, body)
+
+    def h_dependency_remove(body: Any) -> dict:
+        return dependencies.remove_dependency(conn, body)
+
+    def h_impacts(_: Any) -> dict:
+        return {"impacts": dependencies.list_impacts(conn)}
+
     import os
     web_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
     web_index = os.path.join(web_root, "index.html")
@@ -223,6 +240,10 @@ def run_alert_service(host: str, port: int) -> ThreadingHTTPServer:
             ("GET", "/api/silence", h_silence_get),
             ("POST", "/api/silence", h_silence_set),
             ("DELETE", "/api/silence", h_silence_clear),
+            ("GET", "/api/dependencies", h_dependencies_list),
+            ("POST", "/api/dependencies", h_dependency_add),
+            ("DELETE", "/api/dependencies", h_dependency_remove),
+            ("GET", "/api/impacts", h_impacts),
         ],
         "static_index": web_index,
         "static_dir": os.path.join(web_root, "static"),

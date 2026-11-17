@@ -29,6 +29,38 @@
 </section>
 
 <section class="card">
+  <h2>服务依赖（上游指纹 → 下游指纹，拒绝成环）</h2>
+  <form id="dependency-form">
+    <label>上游服务指纹
+      <input type="text" id="dep-upstream" placeholder="例如：svc/db" required>
+    </label>
+    <label>下游服务指纹
+      <input type="text" id="dep-downstream" placeholder="例如：svc/order" required>
+    </label>
+    <button type="submit">新增依赖</button>
+  </form>
+  <p class="hint">依赖可跨多级：上游某轮故障触发期间，所有沿依赖边可达的下游均记为受影响；成环（含自依赖）会被拒绝。</p>
+  <table id="dependencies-table">
+    <thead>
+      <tr><th>上游</th><th></th><th>下游</th><th>建立时间</th><th>操作</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2>依赖影响追踪（按下游服务展示上游故障轮次）</h2>
+  <table id="impacts-table">
+    <thead>
+      <tr><th>下游服务</th><th>上游故障</th><th>轮次</th><th>状态</th>
+        <th>首次受影响时间</th><th>结束时间</th><th>结束原因</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <p class="hint">一轮恢复或删去一条依赖只结束真正失效的影响；同一故障仍有其他依赖路径时影响保持，结束记录继续保留可查。</p>
+</section>
+
+<section class="card">
   <h2>告警（按更新时间倒序）</h2>
   <table id="alerts-table">
     <thead>

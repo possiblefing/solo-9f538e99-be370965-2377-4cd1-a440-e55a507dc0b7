@@ -76,4 +76,6 @@ th { color: var(--muted); font-weight: 600; }
 .badge-failed { background: rgba(239,68,68,.18); color: var(--bad); }
 .silence-on { color: var(--warn); font-weight: 600; }
 .silence-off { color: var(--ok); }
+.impact-active td { background: rgba(245,158,11,.08); }
+.impact-ended td { opacity: .65; }
 code { color: var(--accent); }
